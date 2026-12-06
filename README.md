@@ -18,7 +18,7 @@ as a `.syx` file.
 
 **Setup tab:** the current multisetup: what each of the 32 MIDI channels
 plays, the Master menu, the master effects and arpeggiator, MIDI controller
-assignments and Beats, saved to and loaded from the unit's 128 setups.
+assignments and Beats, saved to and loaded from the unit's 64 setups.
 
 ## Presets tab
 
@@ -69,8 +69,10 @@ assignments and Beats, saved to and loaded from the unit's 128 setups.
 ## Setup tab
 
 - **Get from P2K** reads the current multisetup. Every change goes to the unit
-  as you make it; **Save…** stores the setup in one of its 128 locations,
+  as you make it; **Save…** stores the setup in one of its 64 locations,
   **Load** makes a stored one current (with the setup names, once read).
+  The other tabs change the setup too (a preset picked in the Presets tab,
+  an editor session), so the tab reads it again when you come back to it.
 - **MIDI channels:** for each of the 32 channels (1A–16A, and 1B–16B behind a
   toggle): on/off, ROM and preset by name, volume, pan, output, arp, and
   whether it takes program changes. The basic channel and the app's own
@@ -149,9 +151,10 @@ differs:
   sends 52 common parameters, a P2500 56); decoding follows the header, and
   presets are re-encoded with the sizes they came with.
 - **Setups** are read as one setup dump. Its sections hold parameters in id
-  order, sized by its header; which ids the MIDI section skips differs between
-  the spec and prodatum, so both readings are tried and the one where the
-  SysEx ID and the footswitch/knob CC numbers make sense is used. Changes go
+  order, sized by its header; where the SysEx ID sits in the MIDI section
+  differs between the spec and prodatum, so two readings are tried and the one
+  where the SysEx ID and the footswitch/knob CC numbers make sense is used. A
+  dump whose length doesn't match its header's counts is flagged as well. Changes go
   out as parameter edits by id, after the multimode channel select for
   channel settings and the layer select for Beats triggers and parts. Save and
   Load use E-MU's Copy Setup command; after a Load the SysEx ID is set back

@@ -25,7 +25,7 @@
     banks: Array.from({ length: 16 }, () => ({ msb: 4, lsb: 0 })),
     current: { romId: 4, number: 0 },
     setup: null,       // current multisetup: { name, common, channels, counts }
-    stored: [],        // 128 stored setups
+    stored: [],        // 64 stored setups
     beats: null,       // { triggers: [{160, 161}] x24, parts: [{164, 165, 166}] x16 }
   };
   window.SIM = sim;
@@ -73,7 +73,7 @@
     return { name: ("Setup " + n).padEnd(16).slice(0, 16), common, channels, counts: Object.assign({}, c) };
   }
   const cloneSetup = (x) => JSON.parse(JSON.stringify(x));
-  for (let n = 0; n < 128; n++) sim.stored.push(defaultSetup(n));
+  for (let n = 0; n < 64; n++) sim.stored.push(defaultSetup(n));
   sim.setup = cloneSetup(sim.stored[0]);
   sim.beats = {
     triggers: Array.from({ length: 24 }, (_, t) => ({ 160: 36 + t, 161: t >= 20 ? 1 : 0 })),
@@ -190,10 +190,12 @@
       reply(P2KC.encodeSetup(sim.setup, { dev: sim.dev }));
     } else if (raw[5] === P2KC.CMD.COPY_SETUP) {
       const src = P2KC.dec14(raw[6], raw[7]), dst = P2KC.dec14(raw[8], raw[9]);
-      if (dst < 0) { sim.setup = cloneSetup(sim.stored[src]); sim.basicChannel = sim.setup.common[139]; }
-      else if (src < 0) sim.stored[dst] = cloneSetup(sim.setup);
+      // Locations the unit doesn't have are ignored.
+      if (dst < 0) { if (sim.stored[src]) { sim.setup = cloneSetup(sim.stored[src]); sim.basicChannel = sim.setup.common[139]; } }
+      else if (src < 0 && dst < sim.stored.length) sim.stored[dst] = cloneSetup(sim.setup);
     } else if (raw[5] === P2KC.CMD.NAME_REQ) {
       const type = raw[6], number = P2KC.decU14(raw[7], raw[8]), romId = P2KC.decU14(raw[9], raw[10]);
+      if (type === 4 && !sim.stored[number]) return;
       const name = type === 4 ? sim.stored[number].name
         : type === 1 && romId === 0 ? sim.user[number].name : (P2KD.presetName(romId, number) || "").padEnd(16);
       reply([0xf0, 0x18, 0x0f, sim.dev, 0x55, 0x0b, type, ...P2KC.enc14(number), ...P2KC.enc14(romId),

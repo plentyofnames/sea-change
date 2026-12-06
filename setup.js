@@ -12,7 +12,11 @@
  *   hidden if the unit doesn't answer them. Every change goes out at once as a
  *   parameter edit, after MULTIMODE_CHANNEL_SELECT (129) or LAYER_SELECT (898)
  *   where needed (Midi.select, shared with the editor). Save/Load copy between
- *   the current setup and the 128 stored ones (Copy Setup, 2Ch).
+ *   the current setup and the 64 stored ones (Copy Setup, 2Ch).
+ *
+ *   The other tabs change the setup too (a preset picked in the Presets tab,
+ *   an editor session): they mark this tab stale and it reads the setup again
+ *   the next time it is shown.
  * ==========================================================================*/
 const Setup = (() => {
   const $ = (id) => document.getElementById(id);
@@ -21,13 +25,15 @@ const Setup = (() => {
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const ID = { MM_CHANNEL: 129, LAYER_SELECT: 898, NAME: 142, SYSEX_ID: 388, BASIC_CHANNEL: 139 };
-  const SETUPS = 128;
+  const SETUPS = 64;      // stored setups 0..63 (prodatum's available_setups for this family)
 
   const S = {
     setup: null,          // P2KC.decodeSetup() result
     beats: null,          // { triggers: [{160, 161}] x24, parts: [{164, 165, 166}] x16 }
     beatsState: "none",   // "none" | "reading" | "ok" | "unanswered"
     busy: false,
+    readingNames: false,
+    stale: false,         // the unit's setup changed behind this page's back: read it again
     showB: false,         // channels 1B-16B too
   };
 
@@ -80,12 +86,13 @@ const Setup = (() => {
     scheduleRepaint();
   }
 
-  // A channel's preset. On the first 16 channels with program changes on, the
-  // way the Presets tab does it (bank select + program change); otherwise as
-  // multimode parameter edits.
+  // A channel's preset. On an enabled channel among the first 16 with program
+  // changes on, the way the Presets tab does it (bank select + program change:
+  // a disabled channel ignores channel messages); otherwise as multimode
+  // parameter edits.
   function selectPreset(ch) {
     const p = S.setup.channels[ch], rom = p[138], number = p[130];
-    if (ch < 16 && p[137]) {
+    if (ch < 16 && p[137] && p[135]) {
       Midi.sendNow([0xb0 | ch, 0, rom]);
       Midi.sendNow([0xb0 | ch, 32, number >> 7]);
       Midi.sendNow([0xc0 | ch, number & 127]);
@@ -94,11 +101,19 @@ const Setup = (() => {
         C.paramEdit(Midi.devId, [[138, rom]]), C.paramEdit(Midi.devId, [[130, number]])],
         { key: "c" + ch + ":preset", gap: 30 });
     }
-    if (ch === Midi.channel) {
-      const name = rom === 0 ? UserNames.get(number) : D.presetName(rom, number);
-      Presets.markActive(rom, number);
-      document.dispatchEvent(new CustomEvent("p2k:preset-selected", { detail: { romId: rom, number, name } }));
-    }
+    if (ch === Midi.channel) announcePreset(rom, number);
+  }
+
+  // The app's channel plays another preset now: tell the other tabs. This tab
+  // made the change itself, so its own listener must not take it for news.
+  let announcing = false;
+  function announcePreset(romId, number) {
+    const name = romId === 0 ? UserNames.get(number) : D.presetName(romId, number);
+    Presets.markActive(romId, number);
+    announcing = true;
+    try {
+      document.dispatchEvent(new CustomEvent("p2k:preset-selected", { detail: { romId, number, name } }));
+    } finally { announcing = false; }
   }
 
   function setBeat(kind, idx, id, v) {
@@ -135,26 +150,40 @@ const Setup = (() => {
     return true;
   }
 
-  // One parameter request for a trigger or part: select it, ask, collect the answers.
+  // One parameter request for a trigger or part: select it, ask, collect the
+  // answers. Both messages go through the paced queue (the unit drops SysEx that
+  // comes too fast), and the wait starts when the request actually goes out.
   function requestIndexed(idx, ids) {
     return new Promise((resolve, reject) => {
       const got = {};
-      const timer = setTimeout(() => { off(); reject(new Error("no answer")); }, 700);
+      let timer = null;
+      const fail = () => { off(); reject(new Error("no answer")); };
       const off = Midi.listen((m) => {
         if (m.type !== "param") return;
         for (const [id, v] of m.params) if (ids.includes(id)) got[id] = v;
         if (ids.every((id) => id in got)) { clearTimeout(timer); off(); resolve(got); }
       });
-      for (const msg of Midi.select(ID.LAYER_SELECT, idx)) Midi.sendNow(msg);
-      Midi.sendNow(C.paramRequest(Midi.devId, ids));
+      Midi.enqueue(() => Midi.select(ID.LAYER_SELECT, idx), { gap: 20 });
+      const queued = Midi.enqueue(() => {
+        timer = setTimeout(fail, 700);
+        return [C.paramRequest(Midi.devId, ids)];
+      }, { gap: 20 });
+      if (!queued) fail();
     });
   }
 
   async function readBeatLayout() {
+    // A lost answer is asked for once more, selecting the trigger/part again.
+    const ask = async (idx, ids) => {
+      try { return await requestIndexed(idx, ids); } catch {
+        Midi.forgetSelection(ID.LAYER_SELECT);
+        return requestIndexed(idx, ids);
+      }
+    };
     try {
       const triggers = [], parts = [];
-      for (let t = 0; t < 24; t++) triggers.push(await requestIndexed(t, [160, 161]));
-      for (let p = 0; p < 16; p++) parts.push(await requestIndexed(p, [164, 165, 166]));
+      for (let t = 0; t < 24; t++) triggers.push(await ask(t, [160, 161]));
+      for (let p = 0; p < 16; p++) parts.push(await ask(p, [164, 165, 166]));
       S.beats = { triggers, parts };
       S.beatsState = "ok";
     } catch {
@@ -163,40 +192,58 @@ const Setup = (() => {
     }
   }
 
-  async function getFromUnit() {
-    if (S.busy) return;
+  // One conversation with the unit at a time. Resolves to what the task
+  // returns, or false when another one is still running.
+  async function exclusive(task) {
+    if (S.busy) return false;
     S.busy = true;
     paintBar();
+    try { return await task(); } finally {
+      S.busy = false;
+      paintBar();
+    }
+  }
+
+  // Reads the current setup into the page; true once it has. `refresh` is a
+  // re-read after another tab touched the unit: the Beats trigger layout can't
+  // have changed, so the one already read is kept.
+  async function readSetup({ refresh = false } = {}) {
     try {
-      if (!(await ready())) return;
+      if (!(await ready())) return false;
       await Midi.idle();
       setStatus("Reading the current setup from the P2K…");
       const answer = Midi.waitFor((m) => m.type === "setup", 3000, "setup dump");
       Midi.sendNow(C.setupDumpRequest(Midi.devId));
       const m = await answer;
       S.setup = C.decodeSetup(m.bytes);
-      S.beats = null;
-      S.beatsState = hasBeats() ? "reading" : "none";
+      S.stale = false;
+      if (!(refresh && S.beatsState === "ok" && hasBeats())) {
+        S.beats = null;
+        S.beatsState = hasBeats() ? "reading" : "none";
+      }
       buildPage();
-      if (hasBeats()) {
+      if (S.beatsState === "reading") {
         await readBeatLayout();
         buildPage();
       }
       if (!S.setup.verified) {
-        setStatus("Read the setup, but its layout didn't check out (the SysEx ID inside doesn't match the unit's). " +
-          "The values shown may be shifted; edits still go to the right parameters.", "err");
+        setStatus("Read the setup, but its layout didn't check out (" + (S.setup.lengthOk
+          ? "the SysEx ID inside doesn't match the unit's"
+          : "it is " + S.setup.bytes + " bytes where its section counts add up to " + S.setup.expectedBytes) +
+          "). The values shown may be shifted; edits still go to the right parameters.", "err");
       } else {
         setStatus("Read the current setup \"" + S.setup.name.trim() + "\". Changes go to the P2K as you make them; " +
-          "Save… stores the setup in one of its 128 locations.", "ok");
+          "Save… stores the setup in one of its " + SETUPS + " locations.", "ok");
       }
       if (!names.some(Boolean)) readNames();
+      return true;
     } catch (e) {
       setStatus(e.message + ". Check the MIDI input and the SysEx ID.", "err");
-    } finally {
-      S.busy = false;
-      paintBar();
+      return false;
     }
   }
+
+  const getFromUnit = (o) => exclusive(() => readSetup(o));
 
   async function readNames() {
     if (S.readingNames || !(await ready())) return;
@@ -204,7 +251,8 @@ const Setup = (() => {
     paintBar();
     try {
       for (let n = 0; n < SETUPS; n++) {
-        const answer = Midi.waitFor((m) => m.type === "name" && m.objType === C.OBJ.SETUP, 1000, "setup name");
+        const answer = Midi.waitFor((m) => m.type === "name" && m.objType === C.OBJ.SETUP && m.number === n,
+          1000, "setup name");
         Midi.sendNow(C.nameRequest(Midi.devId, C.OBJ.SETUP, n, 0));
         names[n] = (await answer).name;
         if (n % 16 === 15) setStatus("Reading setup names " + (n + 1) + "/" + SETUPS + "…");
@@ -221,37 +269,47 @@ const Setup = (() => {
     }
   }
 
-  async function loadSetup(n) {
-    if (S.busy || !(await ready())) return;
-    await Midi.idle();
-    Midi.sendNow(C.copySetup(Midi.devId, n, -1));
-    await sleep(300);
-    // A setup carries its own SysEx ID: make sure the unit still answers to ours (prodatum does the same).
-    Midi.sendNow(C.paramEdit(0x7f, [[ID.SYSEX_ID, Midi.devId]]));
-    Midi.forgetSelection(ID.MM_CHANNEL);
-    Midi.forgetSelection(ID.LAYER_SELECT);
-    document.dispatchEvent(new CustomEvent("p2k:setup-changed"));
-    await sleep(100);
-    await getFromUnit();
-    if (S.setup) {
-      const p = S.setup.channels[Midi.channel];
-      if (p) {
-        const name = p[138] === 0 ? UserNames.get(p[130]) : D.presetName(p[138], p[130]);
-        Presets.markActive(p[138], p[130]);
-        document.dispatchEvent(new CustomEvent("p2k:preset-selected", { detail: { romId: p[138], number: p[130], name } }));
+  function loadSetup(n) {
+    return exclusive(async () => {
+      if (!(await ready())) return;
+      await Midi.idle();
+      Midi.sendNow(C.copySetup(Midi.devId, n, -1));
+      await sleep(300);
+      // A setup carries its own SysEx ID: make sure the unit still answers to ours (prodatum does the same).
+      Midi.sendNow(C.paramEdit(0x7f, [[ID.SYSEX_ID, Midi.devId]]));
+      Midi.forgetSelection(ID.MM_CHANNEL);
+      Midi.forgetSelection(ID.LAYER_SELECT);
+      document.dispatchEvent(new CustomEvent("p2k:setup-changed"));
+      await sleep(100);
+      if (!(await readSetup())) {
+        // The unit has the stored setup now, the page doesn't.
+        if (S.setup) S.stale = true;
+        setStatus("Sent setup " + String(n).padStart(3, "0") + " to the P2K's current setup, but couldn't read it back" +
+          (S.setup ? ", so this page still shows the previous one" : "") +
+          ". Check the MIDI input and the SysEx ID, then Get from P2K.", "err");
+        return;
       }
-      setStatus("Loaded setup " + setupLabel(n).trim() + ".", "ok");
-    }
+      // What is current now is what location n holds: its name is known for sure.
+      names[n] = S.setup.name;
+      saveNames();
+      fillSetupLists();
+      const p = S.setup.channels[Midi.channel];
+      if (p) announcePreset(p[138], p[130]);
+      if (S.setup.verified) setStatus("Loaded setup " + setupLabel(n).trim() + ".", "ok");
+    });
   }
 
-  async function saveSetup(n) {
-    if (S.busy || !S.setup || !(await ready())) return;
-    await Midi.idle();
-    Midi.sendNow(C.copySetup(Midi.devId, -1, n));
-    names[n] = S.setup.name;
-    saveNames();
-    fillSetupLists();
-    setStatus("Saved the current setup to " + setupLabel(n).trim() + ".", "ok");
+  function saveSetup(n) {
+    if (!S.setup) return false;
+    return exclusive(async () => {
+      if (!(await ready())) return;
+      await Midi.idle();
+      Midi.sendNow(C.copySetup(Midi.devId, -1, n));
+      names[n] = S.setup.name;
+      saveNames();
+      fillSetupLists();
+      setStatus("Saved the current setup to " + setupLabel(n).trim() + ".", "ok");
+    });
   }
 
   /* ------------------------------ view ---------------------------------- */
@@ -299,6 +357,7 @@ const Setup = (() => {
     const line2 = el("span");
     if (S.busy) line2.textContent = "talking to the P2K…";
     else if (S.readingNames) line2.textContent = "reading setup names…";
+    else if (S.setup && S.stale) line2.appendChild(el("span", "dirty", "the P2K's setup has changed since: Get from P2K"));
     else if (S.setup) line2.appendChild(el("span", "live", "● changes go to the P2K as you make them"));
     else line2.textContent = "Get it from the P2K to edit it";
     src.append(line1, line2);
@@ -525,6 +584,15 @@ const Setup = (() => {
   });
   // The app's channel moved: the highlighted row follows.
   $("channel").addEventListener("change", () => scheduleRepaint());
+  // A port appeared or went: the buttons depend on having an output.
+  document.addEventListener("p2k:ports-changed", () => paintBar());
+
+  // Another tab changed the unit's setup: a preset picked in the Presets tab
+  // (the channel's preset), an editor session (the basic channel, the channel's
+  // ROM, the preset a Write selects). Read it again when this tab is next shown.
+  const markStale = () => { if (!announcing && S.setup) S.stale = true; };
+  document.addEventListener("p2k:preset-selected", markStale);
+  document.addEventListener("p2k:setup-touched", markStale);
 
   let shownOnce = false;
   function shown() {
@@ -533,6 +601,8 @@ const Setup = (() => {
       fillSetupLists();
       buildPage();
       if (Midi.output && Midi.input) getFromUnit();
+    } else if (S.stale && Midi.output && Midi.input) {
+      getFromUnit({ refresh: true });
     }
     paintBar();
   }

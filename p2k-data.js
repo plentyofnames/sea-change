@@ -448,7 +448,7 @@ const P2KD = (() => {
   def(402, "Tempo up", -3, 31, tempoCtl);
   def(403, "Tempo down", -3, 31, tempoCtl);
   def(404, "Knobs MIDI out", 0, 1, opts(OFF_ON));
-  def(405, "SysEx packet delay", 0, 1000, { fmt: (v) => v + " ms" });
+  def(405, "SysEx packet delay", 0, 8000, { fmt: (v) => v + " ms" });
 
   // Master effects and arpeggiator: the preset's parameters at other ids, without "Master".
   const mirror = (from, to, extra) => { PARAMS[to] = Object.assign({}, PARAMS[from], { id: to }, extra || {}); };
