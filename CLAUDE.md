@@ -24,7 +24,8 @@ Key facts that trip people up:
   A1 A2 D1 D2 R1 R2 (`P2KD.STAGE_TIME_ORDER`).
 - The SysEx edit buffer is the basic channel's (param 139). After any dump,
   send 129 = channel, 138 = 0, 897 = -1 or live edits are ignored (prodatum).
-- Layer params need 898 (LAYER_SELECT) first; `unitLayer` tracks what was sent.
+- Layer params need 898 (LAYER_SELECT) first; `Midi.select()` tracks what was
+  sent (see the shared-selections note below).
 - Live edits only touch notes played afterwards; the unit drops floods of
   edits ("Sysex too fast"), hence the 20 ms pacing and coalescing.
 - Closed-loop dumps: header is ACKed as packet 0; send packet n+1 on ACK n;
@@ -36,10 +37,13 @@ Key facts that trip people up:
 - The editor worked on the user's P2K in a longer hardware session
   (2026-10-06). Note any hardware findings that contradict the above here.
 - Setup tab (not yet tried on hardware): the setup dump (1Ch) is decoded by
-  section with ids in order; the MIDI section's gaps are uncertain (spec:
-  385, 386, 388, 391..; prodatum's code: none), so `decodeSetup` tries both
-  and keeps the plausible one (SysEx ID = dump's device byte, footswitch CCs
-  64-79, knobs I-L 70-95). Writes never depend on that: they're param edits.
+  section with ids in order; where the SysEx ID sits in the MIDI section is
+  uncertain (spec: 385, 386, 388, 391..; prodatum's `idmap` skips the same
+  three ids from 391 up but reads 388 one slot later, where 391 is), so
+  `decodeSetup` tries the spec's layout and a gap-free one and keeps the
+  plausible one (SysEx ID = dump's device byte, footswitch CCs 64-79, knobs
+  I-L 70-95, length = what the header's counts add up to). Writes never
+  depend on that: they're param edits.
 - 129 (multimode channel) and 898 (layer, or Beats trigger/part) are shared
   selections: both tabs build them with `Midi.select()` inside deferred
   queue builders, so neither tab's edits land on the other's selection.
@@ -48,6 +52,20 @@ Key facts that trip people up:
   Edisyn nor prodatum use, and the card hides itself if they go unanswered.
 - After Copy Setup into the current setup, re-send 388 = the app's SysEx ID
   with device 7F (a stored setup can carry another ID; prodatum does this too).
+- 64 stored setups (prodatum's `available_setups`; 16 on an Audity 2000).
+- Setup names are asked for by number (Generic Name Request, type 4).
+  prodatum instead copies each stored setup into the current one before
+  asking, which suggests the unit only names the current setup: check on
+  hardware whether the names read differ per location. A Load records the
+  loaded location's name from the dump, which is right either way.
+- The Presets tab and the editor change the multisetup (a channel's preset;
+  the basic channel and 138 = 0 at session start): they fire
+  `p2k:preset-selected` / `p2k:setup-touched` and the Setup tab re-reads the
+  dump when it is next shown.
+- Still to try on hardware for the Setup tab: preset changes on a disabled
+  channel or one with program changes off go out as 129/138/130 edits
+  (prodatum only ever uses bank select + program change); the Beats layout
+  read sends each LAYER_SELECT and request 20 ms apart with one retry.
 
 Testing: serve the folder (`.claude/launch.json` in the parent folder, port
 8920), open `test.html` after touching the core. No MIDI in the preview pane:

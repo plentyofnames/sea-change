@@ -75,8 +75,12 @@ const Midi = (() => {
     fillPorts($in, ins, preferredIn || (outName ? { id: "", name: outName } : null),
       ins.length ? "— None —" : "— No MIDI inputs found —");
     bindInput();
+    portsChanged();
     return foundOut;
   }
+
+  // The tabs enable their buttons by what is connected: tell them when that changes.
+  function portsChanged() { document.dispatchEvent(new CustomEvent("p2k:ports-changed")); }
 
   function output() { return access ? access.outputs.get($out.value) || null : null; }
   function input() { return access ? access.inputs.get($in.value) || null : null; }
@@ -204,12 +208,14 @@ const Midi = (() => {
     preferredOut = out ? { id: out.id, name: out.name } : null;
     selected[129] = selected[898] = null;
     saveSettings();
+    portsChanged();
   });
   $in.addEventListener("change", () => {
     const inp = input();
     preferredIn = inp ? { id: inp.id, name: inp.name } : null;
     bindInput();
     saveSettings();
+    portsChanged();
   });
   $channel.addEventListener("change", saveSettings);
   $dev.addEventListener("change", () => { selected[129] = selected[898] = null; saveSettings(); });
@@ -286,8 +292,9 @@ const UserNames = (() => {
     try {
       for (let n = from; n < from + count && !job.cancelled; n++) {
         Midi.sendNow(P2KC.nameRequest(Midi.devId, P2KC.OBJ.PRESET, n, 0));
-        // Requests go one at a time, so the next preset-name answer is this one's.
-        const m = await Midi.waitFor((x) => x.type === "name" && x.objType === P2KC.OBJ.PRESET, 1500, "preset name");
+        // The answer names its preset: the editor may be asking for another name meanwhile.
+        const m = await Midi.waitFor((x) => x.type === "name" && x.objType === P2KC.OBJ.PRESET &&
+          x.number === n && x.romId === 0, 1500, "preset name");
         names[n] = m.name;
         got++;
         if (onProgress) onProgress(n - from + 1, count);

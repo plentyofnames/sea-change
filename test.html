@@ -110,6 +110,13 @@ t("EOF", hx(P2KC.eof(0)) === "F0 18 0F 00 55 7B F7");
   // edit-buffer header
   const eb = P2KC.encodePreset(p, { dev: 5 });
   t("edit-buffer dump header: dev 5, number 7F 7F, open loop", hx(eb[0].slice(0, 9)) === "F0 18 0F 05 55 10 03 7F 7F", hx(eb[0].slice(0, 9)));
+  // a file with a dump whose header promises more than its data holds, then a good one
+  const liar = P2KC.encodePreset(p, { number: 3 });
+  liar[0] = liar[0].slice(); liar[0][13] += 4;   // 4 more common-general params than the data has
+  let mixed = null, threw = false;
+  try { mixed = P2KC.presetsFromSysex(P2KC.concat([...liar, ...P2KC.encodePreset(p, { number: 9 })])); } catch { threw = true; }
+  t("a dump that doesn't decode is skipped, the next one is still found", !threw && mixed.length === 1 && mixed[0].number === 9,
+    threw ? "threw" : JSON.stringify(mixed.map((f) => f.number)));
   t("data packets carry 244 bytes", eb[1].length === 255 && eb[eb.length - 1].length === 11 + (1494 - 6 * 244));
 }
 
@@ -194,10 +201,17 @@ t("EOF", hx(P2KC.eof(0)) === "F0 18 0F 00 55 7B F7");
   const id0 = Object.assign({}, setup, { common: Object.assign({}, setup.common, { 388: 0 }) });
   const id0d = P2KC.decodeSetup(P2KC.encodeSetup(id0, { dev: 0, layout: P2KC.SETUP_LAYOUTS[1] }));
   t("SysEx ID 0: the layout is still told apart by the CC ranges", id0d.verified && id0d.layout === "MIDI without gaps", id0d.layout);
+  // a dump longer than its counts say: one of the counts is off, so nothing after it can be trusted
+  const padded = new Uint8Array(bytes.length + 2);
+  padded.set(bytes.subarray(0, bytes.length - 1)); padded[padded.length - 1] = 0xf7;
+  const longD = P2KC.decodeSetup(padded);
+  t("a dump longer than its counts is left unverified", d.lengthOk && d.bytes === d.expectedBytes
+    && longD.verified === false && longD.lengthOk === false && longD.bytes === longD.expectedBytes + 2, JSON.stringify([longD.bytes, longD.expectedBytes]));
   t("copy setup: stored 5 -> current", P2KC.hex(P2KC.copySetup(0, 5, -1)) === "F0 18 0F 00 55 2C 05 00 7F 7F F7");
   t("setup dump request", P2KC.hex(P2KC.setupDumpRequest(0)) === "F0 18 0F 00 55 1D F7");
   t("multimode pan shows 64 as center", P2KD.format(132, 64) === "C" && P2KD.format(132, 0) === "L64" && P2KD.format(132, 127) === "R63");
   t("channel names", P2KD.chName(0) === "1A" && P2KD.chName(31) === "16B" && P2KD.format(140, -1) === "Master FX");
+  t("SysEx packet delay goes up to the spec's 8 s", P2KD.PARAMS[405].max === 8000);
   t("master FX has no 'Master' algorithm", P2KD.PARAMS[513].min === 1 && P2KD.format(513, 1) === "Room 1");
 }
 

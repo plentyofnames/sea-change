@@ -309,9 +309,11 @@ const P2KC = (() => {
   // params in id order per section (master general, master MIDI, master FX,
   // master arp - the spec's "reserved" -, non-channel), then each channel's.
   // Which ids a section skips isn't spelled out. The spec's content list gives
-  // general 257-260, 264.. (prodatum agrees) and MIDI 385, 386, 388, 391..;
-  // prodatum's code counts the MIDI section without gaps. decodeSetup tries
-  // both and keeps the one whose SysEx ID (388) matches the unit that sent it.
+  // general 257-260, 264.. (prodatum agrees) and MIDI 385, 386, 388, 391..
+  // prodatum's idmap() agrees from 391 up (it skips three ids) but reads 388
+  // itself from the slot after, the one it also gives 391, so it doesn't settle
+  // where the SysEx ID sits. decodeSetup tries the spec's layout and a gap-free
+  // one and keeps the one whose SysEx ID (388) matches the unit that sent it.
   const SETUP_COUNTS_KEYS = ["general", "midi", "fx", "arp", "nonChannel", "channels", "perChannel"];
   const DEFAULT_SETUP_COUNTS = { general: 19, midi: 22, fx: 16, arp: 21, nonChannel: 3, channels: 32, perChannel: 9 };
   const idSeq = (start, skip) => (n) => {
@@ -359,20 +361,29 @@ const P2KC = (() => {
       [399, 400, 401].every((id) => within(id, 64, 79)) && [406, 407, 408, 409].every((id) => within(id, 70, 95));
   }
 
-  // -> { dev, name, counts, common, channels, layout, verified }
+  // -> { dev, name, counts, common, channels, layout, verified, bytes, expectedBytes, lengthOk }
+  // verified: the layout's SysEx ID and CC ranges check out, and the dump is
+  // exactly as long as its section counts say (a longer one means a count is
+  // off, which would shift every section after it).
   function decodeSetup(d) {
     const w = (k) => decU14(d[k], d[k + 1]);
     const c = {};
     SETUP_COUNTS_KEYS.forEach((k, i) => { c[k] = w(6 + i * 2); });
-    if (d.length < setupBytes(c)) throw new Error("setup dump too short: " + d.length + " < " + setupBytes(c));
+    const expectedBytes = setupBytes(c);
+    if (d.length < expectedBytes) throw new Error("setup dump too short: " + d.length + " < " + expectedBytes);
+    const lengthOk = d.length === expectedBytes;
     let name = "";
     for (let i = 20; i < 36; i++) name += String.fromCharCode(d[i] & 0x7f);
     const dev = d[3];
+    const result = (layout, r, plausible) => Object.assign({
+      dev, name, counts: c, layout: layout.name, verified: plausible && lengthOk,
+      bytes: d.length, expectedBytes, lengthOk,
+    }, r);
     let fallback = null;
     for (const layout of SETUP_LAYOUTS) {
       const r = decodeSetupWith(d, layout, c);
-      if (plausibleSetup(r.common, dev)) return Object.assign({ dev, name, counts: c, layout: layout.name, verified: true }, r);
-      if (!fallback) fallback = Object.assign({ dev, name, counts: c, layout: layout.name, verified: false }, r);
+      if (plausibleSetup(r.common, dev)) return result(layout, r, true);
+      if (!fallback) fallback = result(layout, r, false);
     }
     return fallback;
   }
@@ -403,11 +414,13 @@ const P2KC = (() => {
     return out;
   }
 
-  // All presets in a file -> [{ preset, number, romId }].
+  // All presets in a file -> [{ preset, number, romId }]. A dump that doesn't
+  // decode (its header and data disagree) is skipped; the rest are still found.
   function presetsFromSysex(bytes) {
     const asm = PresetAssembler(), found = [];
     for (const m of splitSysex(bytes)) {
-      const r = asm.feed(classify(m));
+      let r;
+      try { r = asm.feed(classify(m)); } catch { asm.reset(); continue; }
       if (r && r.done) found.push({ preset: r.preset, number: r.number, romId: r.romId });
     }
     return found;

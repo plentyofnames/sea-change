@@ -98,7 +98,9 @@ const Editor = (() => {
       for (let i = 0; i < 16; i++) {
         if (old[i] === name[i]) continue;
         const c = name.charCodeAt(i);
-        Midi.enqueue(() => [C.paramEdit(Midi.devId, [[ID.NAME + i, c]])], { key: "n" + i, gap: 20 });
+        // Like sendParam: the Setup tab may have moved the channel selection.
+        Midi.enqueue(() => [...Midi.select(ID.MM_CHANNEL, Midi.channel), C.paramEdit(Midi.devId, [[ID.NAME + i, c]])],
+          { key: "n" + i, gap: 20 });
       }
     }
     scheduleRepaint();
@@ -208,7 +210,8 @@ const Editor = (() => {
       const basic = (await answer).params.find((p) => p[0] === ID.BASIC_CHANNEL)[1];
       if (basic !== ch) {
         Midi.sendNow(C.paramEdit(dev, [[ID.BASIC_CHANNEL, ch]]));
-        note = " Set the P2K's basic channel from " + (basic + 1) + " to " + (ch + 1) + " so its edit buffer is this channel's preset.";
+        setupTouched();
+        note =" Set the P2K's basic channel from " + (basic + 1) + " to " + (ch + 1) + " so its edit buffer is this channel's preset.";
       }
       preparedChannel = ch;
     } catch { /* no answer: a dump request will report it */ }
@@ -216,10 +219,15 @@ const Editor = (() => {
     return note;
   }
 
+  // The multisetup changed under the Setup tab (basic channel, a channel's ROM
+  // or preset): it reads the setup again when it is next shown.
+  const setupTouched = () => document.dispatchEvent(new CustomEvent("p2k:setup-touched"));
+
   // Point the unit's SysEx editing at the edit buffer (and make it take live edits).
   // The layer selection is forgotten when the last message actually goes out.
   function startSession() {
     const ch = Midi.channel;
+    setupTouched();
     Midi.enqueue(() => {
       Midi.selectedAs(ID.MM_CHANNEL, ch);
       return [C.paramEdit(Midi.devId, [[ID.MM_CHANNEL, ch]])];
@@ -316,7 +324,9 @@ const Editor = (() => {
   async function userName(number) {
     if (UserNames.get(number)) return UserNames.get(number);
     try {
-      const answer = Midi.waitFor((m) => m.type === "name" && m.objType === C.OBJ.PRESET, 700);
+      // The answer names its preset: a name scan may be running at the same time.
+      const answer = Midi.waitFor((m) => m.type === "name" && m.objType === C.OBJ.PRESET &&
+        m.number === number && m.romId === 0, 700);
       Midi.sendNow(C.nameRequest(Midi.devId, C.OBJ.PRESET, number, 0));
       const name = (await answer).name;
       UserNames.set(number, name);
@@ -432,6 +442,7 @@ const Editor = (() => {
       Midi.sendNow([0xb0 | ch, 0, 0]);
       Midi.sendNow([0xb0 | ch, 32, bank]);
       Midi.sendNow([0xc0 | ch, pc]);
+      setupTouched();
       await sleep(150);
       UserNames.set(number, written.name);
       Presets.markActive(0, number);
@@ -972,9 +983,10 @@ const Editor = (() => {
   /* ------------------------------ files ---------------------------------- */
   function loadFile(file) {
     const reader = new FileReader();
+    reader.onerror = () => setStatus("Couldn't read " + file.name + ".", "err");
     reader.onload = async () => {
       const found = C.presetsFromSysex(new Uint8Array(reader.result));
-      if (!found.length) { setStatus("No Proteus preset dump in " + file.name + ".", "err"); return; }
+      if (!found.length) { setStatus("No complete Proteus preset dump in " + file.name + ".", "err"); return; }
       let idx = 0;
       if (found.length > 1) {
         idx = await pickPreset(found, file.name);
@@ -1214,6 +1226,8 @@ const Editor = (() => {
     if (f) loadFile(f);
   });
 
+  // A port appeared or went: Get, Send and Write depend on having an output.
+  document.addEventListener("p2k:ports-changed", () => paintBar());
   // Another input or SysEx ID: the basic-channel check has to be redone.
   $("inport").addEventListener("change", () => { preparedChannel = null; });
   $("devid").addEventListener("change", () => { preparedChannel = null; });
